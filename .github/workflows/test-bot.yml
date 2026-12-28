@@ -1,0 +1,48 @@
+name: Caspian Telegram Bot (Manual Test)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: caspian-telegram-bot-test
+  cancel-in-progress: true
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+      ADMIN_ID: ${{ secrets.ADMIN_ID }}
+      GEMINI_MODEL: gemini-3.5-flash-lite
+      TIMEZONE: Asia/Tehran
+      PROXY_URL: ${{ secrets.PROXY_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Validate required secrets
+        shell: bash
+        run: |
+          test -n "$BOT_TOKEN" || (echo "Missing repository secret: BOT_TOKEN" && exit 1)
+          test -n "$GEMINI_API_KEY" || (echo "Missing repository secret: GEMINI_API_KEY" && exit 1)
+          test -n "$CHANNEL_ID" || (echo "Missing repository secret: CHANNEL_ID" && exit 1)
+          test -n "$ADMIN_ID" || (echo "Missing repository secret: ADMIN_ID" && exit 1)
+
+      - name: Start bot
+        run: python -u bot.py
