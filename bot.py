@@ -54,6 +54,7 @@ def state():
         "times": ["12:00", "17:00"],
         "last": "هنوز پستی منتشر نشده",
         "fired": [],
+        "last_key": None,
         "schedule": {"mode": "daily", "n": 1, "weekdays": [], "times": ["12:00", "17:00"], "anchor": None},
     }
     if STATE.exists():
@@ -80,6 +81,14 @@ def state():
         sched["times"] = list(d.get("times", []))
     d["schedule"] = sched
     d["times"] = list(sched["times"])
+    lp = ROOT / "last_publish.json"
+    if lp.exists():
+        try:
+            r2 = json.loads(lp.read_text(encoding="utf-8"))
+            if isinstance(r2, dict) and r2.get("last_key"):
+                d["last_key"] = r2["last_key"]
+        except Exception:
+            logging.exception("خواندن last_publish.json ناموفق بود")
     return d
 
 def save(s):
@@ -87,7 +96,7 @@ def save(s):
     t.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
     t.replace(STATE)
 
-def push_schedule(sched):
+def github_push(path, obj, message):
     token = os.getenv("GITHUB_TOKEN", "").strip()
     repo = os.getenv("GITHUB_REPO", "MrSixson/caspian-telegram-bot").strip()
     branch = os.getenv("GITHUB_BRANCH", "main").strip()
@@ -95,7 +104,7 @@ def push_schedule(sched):
         return
     try:
         import base64, urllib.request
-        api = f"https://api.github.com/repos/{repo}/contents/schedule.json"
+        api = f"https://api.github.com/repos/{repo}/contents/{path}"
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
         sha = None
         try:
@@ -105,8 +114,8 @@ def push_schedule(sched):
         except Exception:
             sha = None
         payload = {
-            "message": "chore: update schedule",
-            "content": base64.b64encode(json.dumps(sched, ensure_ascii=False, indent=2).encode("utf-8")).decode(),
+            "message": message,
+            "content": base64.b64encode(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")).decode(),
             "branch": branch,
         }
         if sha:
@@ -115,9 +124,10 @@ def push_schedule(sched):
                                      headers={**headers, "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=20) as resp:
             resp.read()
-        logging.info("schedule.json pushed to repo")
+        logging.info("pushed %s to repo", path)
     except Exception:
-        logging.exception("push schedule.json ناموفق بود")
+        logging.exception("push %s ناموفق بود", path)
+
 
 def should_publish_today(s, now):
     sched = s.get("schedule", {}) or {}
@@ -139,6 +149,7 @@ def should_publish_today(s, now):
         return now.weekday() in (sched.get("weekdays") or [])
     return True
 
+
 def admin(uid):
     return ADMIN.isdigit() and str(uid) == ADMIN
 
@@ -159,6 +170,7 @@ async def show_weekday_picker(q, c, edit=False):
         await q.message.edit_text(text, reply_markup=K(rows))
     else:
         await q.message.reply_text(text, reply_markup=K(rows))
+
 
 def hour_label(h):
     ampm = "AM" if h < 12 else "PM"
@@ -184,6 +196,7 @@ async def show_hour_picker(q, c, edit=False):
     else:
         await q.message.reply_text(text, reply_markup=K(rows))
 
+
 async def finalize_schedule(q, c):
     sd = c.user_data.get("sched", {}) or {}
     mode = sd.get("mode", "daily")
@@ -202,7 +215,7 @@ async def finalize_schedule(q, c):
         (ROOT / "schedule.json").write_text(json.dumps(sched, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         logging.exception("نوشتن schedule.json ناموفق بود")
-    push_schedule(sched)
+    github_push("schedule.json", sched, "chore: update schedule")
     c.user_data.pop("sched", None)
     if mode == "daily":
         mode_text = "هر روز"
@@ -215,6 +228,7 @@ async def finalize_schedule(q, c):
         f"✅ زمان‌بندی ذخیره شد.\n{mode_text}\nساعت‌ها: {' '.join(ts)}",
         reply_markup=keyboard(),
     )
+
 
 def keyboard():
     s = state()
@@ -446,7 +460,7 @@ async def ticker(c):
         return
     for slot in s["times"]:
         key = f"{now:%Y-%m-%d} {slot}"
-        if key in s["fired"]:
+        if key == s.get("last_key") or key in s["fired"]:
             continue
         h, m = map(int, slot.split(":"))
         target = now.replace(hour=h, minute=m, second=0, microsecond=0)
@@ -464,7 +478,9 @@ async def ticker(c):
                 await publish(c.bot, text)
                 s = state()
                 s["fired"] = (s["fired"] + [key])[-60:]
+                s["last_key"] = key
                 save(s)
+                github_push("last_publish.json", {"last_key": key}, "chore: update last publish")
                 if ADMIN:
                     await c.bot.send_message(ADMIN, f"✅ پست زمان‌بندی‌شده ارسال شد: {key}")
             except Exception:
