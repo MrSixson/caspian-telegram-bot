@@ -64,6 +64,14 @@ def state():
     sched = d.get("schedule")
     if not isinstance(sched, dict):
         sched = {"mode": "daily", "n": 1, "weekdays": [], "times": list(d.get("times", [])), "anchor": None}
+    sf = ROOT / "schedule.json"
+    if sf.exists():
+        try:
+            r = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(r, dict):
+                sched = r
+        except Exception:
+            logging.exception("خواندن schedule.json ناموفق بود")
     sched.setdefault("mode", "daily")
     sched.setdefault("n", 1)
     sched.setdefault("weekdays", [])
@@ -78,6 +86,38 @@ def save(s):
     t = STATE.with_suffix(".tmp")
     t.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
     t.replace(STATE)
+
+def push_schedule(sched):
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    repo = os.getenv("GITHUB_REPO", "MrSixson/caspian-telegram-bot").strip()
+    branch = os.getenv("GITHUB_BRANCH", "main").strip()
+    if not token:
+        return
+    try:
+        import base64, urllib.request
+        api = f"https://api.github.com/repos/{repo}/contents/schedule.json"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+        sha = None
+        try:
+            req = urllib.request.Request(api + f"?ref={branch}", headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                sha = json.loads(resp.read().decode()).get("sha")
+        except Exception:
+            sha = None
+        payload = {
+            "message": "chore: update schedule",
+            "content": base64.b64encode(json.dumps(sched, ensure_ascii=False, indent=2).encode("utf-8")).decode(),
+            "branch": branch,
+        }
+        if sha:
+            payload["sha"] = sha
+        req = urllib.request.Request(api, data=json.dumps(payload).encode("utf-8"), method="PUT",
+                                     headers={**headers, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+        logging.info("schedule.json pushed to repo")
+    except Exception:
+        logging.exception("push schedule.json ناموفق بود")
 
 def should_publish_today(s, now):
     sched = s.get("schedule", {}) or {}
@@ -158,6 +198,11 @@ async def finalize_schedule(q, c):
     s["schedule"] = sched
     s["times"] = ts
     save(s)
+    try:
+        (ROOT / "schedule.json").write_text(json.dumps(sched, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        logging.exception("نوشتن schedule.json ناموفق بود")
+    push_schedule(sched)
     c.user_data.pop("sched", None)
     if mode == "daily":
         mode_text = "هر روز"
