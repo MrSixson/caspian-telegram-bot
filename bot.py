@@ -28,6 +28,9 @@ PHOTOS.mkdir(exist_ok=True)
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png")
 
+WEEKDAY_LABELS = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"]
+WEEKDAY_PYTHON = [5, 6, 0, 1, 2, 3, 4]
+
 def photo_list():
     found = []
     for folder in (ROOT, PHOTOS):
@@ -51,12 +54,24 @@ def state():
         "times": ["12:00", "17:00"],
         "last": "هنوز پستی منتشر نشده",
         "fired": [],
+        "schedule": {"mode": "daily", "n": 1, "weekdays": [], "times": ["12:00", "17:00"], "anchor": None},
     }
     if STATE.exists():
         try:
             d.update(json.loads(STATE.read_text(encoding="utf-8")))
         except Exception:
             logging.exception("خواندن state.json ناموفق بود")
+    sched = d.get("schedule")
+    if not isinstance(sched, dict):
+        sched = {"mode": "daily", "n": 1, "weekdays": [], "times": list(d.get("times", [])), "anchor": None}
+    sched.setdefault("mode", "daily")
+    sched.setdefault("n", 1)
+    sched.setdefault("weekdays", [])
+    sched.setdefault("anchor", None)
+    if not sched.get("times"):
+        sched["times"] = list(d.get("times", []))
+    d["schedule"] = sched
+    d["times"] = list(sched["times"])
     return d
 
 def save(s):
@@ -64,8 +79,91 @@ def save(s):
     t.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
     t.replace(STATE)
 
+def should_publish_today(s, now):
+    sched = s.get("schedule", {}) or {}
+    mode = sched.get("mode", "daily")
+    if mode == "daily":
+        return True
+    if mode == "everyN":
+        n = int(sched.get("n", 1) or 1)
+        anchor = sched.get("anchor")
+        if not anchor:
+            return True
+        try:
+            from datetime import date
+            a = date.fromisoformat(anchor)
+            return (now.date() - a).days % n == 0
+        except Exception:
+            return True
+    if mode == "weekdays":
+        return now.weekday() in (sched.get("weekdays") or [])
+    return True
+
 def admin(uid):
     return ADMIN.isdigit() and str(uid) == ADMIN
+
+async def show_weekday_picker(q, c, edit=False):
+    sd = c.user_data.get("sched", {})
+    wds = set(sd.get("weekdays", set()) or set())
+    rows = []
+    for i in range(0, 7, 2):
+        row = []
+        for j in range(i, min(i + 2, 7)):
+            py = WEEKDAY_PYTHON[j]
+            mark = "✅ " if py in wds else ""
+            row.append(B(f"{mark}{WEEKDAY_LABELS[j]}", callback_data=f"wd_toggle_{py}"))
+        rows.append(row)
+    rows.append([B("تأیید", callback_data="wd_done"), B("❌ لغو", callback_data="sched_cancel")])
+    text = "📋 روزهای هفته را انتخاب کنید:"
+    if edit:
+        await q.message.edit_text(text, reply_markup=K(rows))
+    else:
+        await q.message.reply_text(text, reply_markup=K(rows))
+
+async def show_hour_picker(q, c, edit=False):
+    sd = c.user_data.get("sched", {})
+    ts = set(sd.get("times", set()) or set())
+    rows = []
+    for i in range(0, 24, 6):
+        row = []
+        for h in range(i, min(i + 6, 24)):
+            key = f"{h:02d}:00"
+            mark = "✅" if key in ts else "⬜"
+            row.append(B(f"{mark}{h:02d}", callback_data=f"hr_toggle_{h}"))
+        rows.append(row)
+    rows.append([B("تأیید", callback_data="hr_done"), B("❌ لغو", callback_data="sched_cancel")])
+    text = "🕒 ساعت‌های انتشار را انتخاب کنید:"
+    if edit:
+        await q.message.edit_text(text, reply_markup=K(rows))
+    else:
+        await q.message.reply_text(text, reply_markup=K(rows))
+
+async def finalize_schedule(q, c):
+    sd = c.user_data.get("sched", {}) or {}
+    mode = sd.get("mode", "daily")
+    n = int(sd.get("n", 1) or 1)
+    anchor = sd.get("anchor")
+    wds = sorted(sd.get("weekdays", set()) or set())
+    ts = sorted(sd.get("times", set()) or set())
+    if mode == "everyN" and not anchor:
+        anchor = datetime.now(TZ).date().isoformat()
+    sched = {"mode": mode, "n": n, "weekdays": wds, "times": ts, "anchor": anchor}
+    s = state()
+    s["schedule"] = sched
+    s["times"] = ts
+    save(s)
+    c.user_data.pop("sched", None)
+    if mode == "daily":
+        mode_text = "هر روز"
+    elif mode == "everyN":
+        mode_text = f"هر {n} روز"
+    else:
+        labels = [WEEKDAY_LABELS[WEEKDAY_PYTHON.index(w)] for w in wds]
+        mode_text = "روزهای " + "، ".join(labels)
+    await q.message.reply_text(
+        f"✅ زمان‌بندی ذخیره شد.\n{mode_text}\nساعت‌ها: {' '.join(ts)}",
+        reply_markup=keyboard(),
+    )
 
 def keyboard():
     s = state()
@@ -101,8 +199,6 @@ async def publish(bot, text):
     imgs = photo_list()
     logging.info("publish: imgs=%d index=%d", len(imgs), s["index"])
     if imgs:
-        # Truncate the raw text safely so the caption stays under 1024 chars
-        # without breaking HTML entities.
         raw = text
         while raw and len(html.escape(raw)) + len(signature) > 1024:
             raw = raw[:-1]
@@ -153,6 +249,7 @@ async def buttons(u, c):
             f"انتشار موفق: {s['count']}\n"
             f"آخرین پست: {s['last']}\n"
             f"ساعت‌ها: {' '.join(s['times'])}\n"
+            f"زمان‌بندی: {('هر روز' if (s.get('schedule', {}).get('mode') == 'daily') else ('هر ' + str(s.get('schedule', {}).get('n', 1)) + ' روز' if (s.get('schedule', {}).get('mode') == 'everyN') else 'روزهای منتخب'))}\n"
             f"عکس‌ها: {len(photo_list())}\n"
             f"مدل: {MODEL}"
         )
@@ -167,15 +264,84 @@ async def buttons(u, c):
         await q.message.reply_text(
             text, reply_markup=K([[B("✅ انتشار در کانال", callback_data="publish"), B("❌ لغو", callback_data="discard")]])
         )
-    elif a in ("topic", "manual", "times", "tone"):
+    elif a in ("topic", "manual", "tone"):
         c.user_data["wait"] = a
         prompts = {
             "topic": "موضوع پست را بفرست:",
             "manual": "متن کامل پست را بفرست:",
-            "times": "ساعت‌ها را با فاصله بفرست، مثل 12:00 17:00",
             "tone": "لحن جدید را بفرست:",
         }
         await q.message.reply_text(prompts[a] + "\n/cancel برای لغو")
+    elif a == "times":
+        c.user_data["sched"] = {"mode": None, "n": 1, "weekdays": set(), "times": set(), "anchor": None}
+        await q.message.reply_text(
+            "📅 نوع زمان‌بندی را انتخاب کنید:",
+            reply_markup=K([
+                [B("هر روز", callback_data="sched_daily")],
+                [B("هر ۲ روز", callback_data="sched_every2"), B("هر ۳ روز", callback_data="sched_every3")],
+                [B("هر ۷ روز (هفتگی)", callback_data="sched_every7")],
+                [B("انتخاب روزهای هفته", callback_data="sched_wd")],
+                [B("❌ لغو", callback_data="sched_cancel")],
+            ]),
+        )
+    elif a == "sched_cancel":
+        c.user_data.pop("sched", None)
+        await q.message.reply_text("لغو شد.", reply_markup=keyboard())
+    elif a == "sched_daily":
+        c.user_data.setdefault("sched", {})["mode"] = "daily"
+        c.user_data["sched"]["n"] = 1
+        await show_hour_picker(q, c)
+    elif a == "sched_every2":
+        c.user_data.setdefault("sched", {})["mode"] = "everyN"
+        c.user_data["sched"]["n"] = 2
+        c.user_data["sched"]["anchor"] = datetime.now(TZ).date().isoformat()
+        await show_hour_picker(q, c)
+    elif a == "sched_every3":
+        c.user_data.setdefault("sched", {})["mode"] = "everyN"
+        c.user_data["sched"]["n"] = 3
+        c.user_data["sched"]["anchor"] = datetime.now(TZ).date().isoformat()
+        await show_hour_picker(q, c)
+    elif a == "sched_every7":
+        c.user_data.setdefault("sched", {})["mode"] = "everyN"
+        c.user_data["sched"]["n"] = 7
+        c.user_data["sched"]["anchor"] = datetime.now(TZ).date().isoformat()
+        await show_hour_picker(q, c)
+    elif a == "sched_wd":
+        c.user_data.setdefault("sched", {})["mode"] = "weekdays"
+        c.user_data["sched"].setdefault("weekdays", set())
+        await show_weekday_picker(q, c)
+    elif a.startswith("wd_toggle_"):
+        idx = int(a.split("_")[-1])
+        sd = c.user_data.setdefault("sched", {})
+        wds = sd.setdefault("weekdays", set())
+        if idx in wds:
+            wds.discard(idx)
+        else:
+            wds.add(idx)
+        await show_weekday_picker(q, c, edit=True)
+    elif a == "wd_done":
+        sd = c.user_data.get("sched", {})
+        if not sd.get("weekdays"):
+            await q.answer("حداقل یک روز انتخاب کن", show_alert=True)
+            return
+        await show_hour_picker(q, c)
+    elif a.startswith("hr_toggle_"):
+        hr = int(a.split("_")[-1])
+        sd = c.user_data.setdefault("sched", {})
+        ts = sd.setdefault("times", set())
+        key = f"{hr:02d}:00"
+        if key in ts:
+            ts.discard(key)
+        else:
+            ts.add(key)
+        await show_hour_picker(q, c, edit=True)
+    elif a == "hr_done":
+        sd = c.user_data.get("sched", {})
+        ts = sd.get("times", set())
+        if not ts:
+            await q.answer("حداقل یک ساعت انتخاب کن", show_alert=True)
+            return
+        await finalize_schedule(q, c)
     elif a == "publish":
         text = c.user_data.get("draft")
         if not text:
@@ -204,16 +370,6 @@ async def messages(u, c):
         await u.message.reply_text(
             value, reply_markup=K([[B("✅ انتشار در کانال", callback_data="publish"), B("❌ لغو", callback_data="discard")]])
         )
-    elif wait == "times":
-        try:
-            from datetime import datetime as dt
-            times = sorted({dt.strptime(x, "%H:%M").strftime("%H:%M") for x in value.split()})
-            s = state()
-            s["times"] = times
-            save(s)
-            await u.message.reply_text("✅ ساعت‌ها ذخیره شد.", reply_markup=keyboard())
-        except ValueError:
-            await u.message.reply_text("قالب ساعت اشتباه است. مثل 12:00 17:00")
     elif wait == "tone":
         s = state()
         s["tone"] = value[:100]
@@ -226,6 +382,8 @@ async def ticker(c):
     s = state()
     now = datetime.now(TZ)
     if s["paused"]:
+        return
+    if not should_publish_today(s, now):
         return
     for slot in s["times"]:
         key = f"{now:%Y-%m-%d} {slot}"
