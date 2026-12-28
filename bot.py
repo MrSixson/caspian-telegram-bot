@@ -120,19 +120,25 @@ async def show_weekday_picker(q, c, edit=False):
     else:
         await q.message.reply_text(text, reply_markup=K(rows))
 
+def hour_label(h):
+    ampm = "AM" if h < 12 else "PM"
+    h12 = h % 12 or 12
+    return f"{h12} {ampm}"
+
 async def show_hour_picker(q, c, edit=False):
     sd = c.user_data.get("sched", {})
     ts = set(sd.get("times", set()) or set())
     rows = []
-    for i in range(0, 24, 6):
+    for i in range(0, 24, 4):
         row = []
-        for h in range(i, min(i + 6, 24)):
+        for h in range(i, min(i + 4, 24)):
             key = f"{h:02d}:00"
             mark = "✅" if key in ts else "⬜"
-            row.append(B(f"{mark}{h:02d}", callback_data=f"hr_toggle_{h}"))
+            row.append(B(f"{mark} {hour_label(h)}", callback_data=f"hr_toggle_{h}"))
         rows.append(row)
+    rows.append([B("همه ۲۴ ساعت", callback_data="hr_all"), B("پاک کردن", callback_data="hr_clear")])
     rows.append([B("تأیید", callback_data="hr_done"), B("❌ لغو", callback_data="sched_cancel")])
-    text = "🕒 ساعت‌های انتشار را انتخاب کنید:"
+    text = "🕒 ساعت‌های انتشار را انتخاب کنید (برای AM و PM همه ۲۴ ساعت را بزنید):"
     if edit:
         await q.message.edit_text(text, reply_markup=K(rows))
     else:
@@ -325,6 +331,14 @@ async def buttons(u, c):
             await q.answer("حداقل یک روز انتخاب کن", show_alert=True)
             return
         await show_hour_picker(q, c)
+    elif a == "hr_all":
+        sd = c.user_data.setdefault("sched", {})
+        sd["times"] = {f"{h:02d}:00" for h in range(24)}
+        await show_hour_picker(q, c, edit=True)
+    elif a == "hr_clear":
+        sd = c.user_data.setdefault("sched", {})
+        sd["times"] = set()
+        await show_hour_picker(q, c, edit=True)
     elif a.startswith("hr_toggle_"):
         hr = int(a.split("_")[-1])
         sd = c.user_data.setdefault("sched", {})
