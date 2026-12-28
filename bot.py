@@ -101,7 +101,12 @@ async def publish(bot, text):
     imgs = photo_list()
     logging.info("publish: imgs=%d index=%d", len(imgs), s["index"])
     if imgs:
-        caption = (safe[:1024 - len(signature)] + signature)[:1024]
+        # Truncate the raw text safely so the caption stays under 1024 chars
+        # without breaking HTML entities.
+        raw = text
+        while raw and len(html.escape(raw)) + len(signature) > 1024:
+            raw = raw[:-1]
+        caption = html.escape(raw) + signature
         try:
             with imgs[s["index"] % len(imgs)].open("rb") as f:
                 await bot.send_photo(CHANNEL, photo=f, caption=caption, parse_mode="HTML")
